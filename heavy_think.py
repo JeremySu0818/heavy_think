@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Streaming LLM benchmark for LM Studio SDK and OpenAI-compatible Chat Completions APIs.
-
-Install: pip install lmstudio openai
-For authenticated OpenAI-compatible endpoints, set BENCHMARK_API_KEY or OPENAI_API_KEY.
-Keys are read from the environment and never written into settings files.
-"""
 
 import json
 import os
@@ -95,7 +89,6 @@ stats = {
     "all_round_tps": [],
     "estimated_rounds": 0,
 }
-infinite_stats = {"total_tokens": 0, "current_tps": 0.0}
 
 
 def generate_absurd_prompt():
@@ -741,8 +734,10 @@ class OpenAIStreamAdapter:
         return self._result
 
     def cancel(self):
-        if self._stream is not None:
-            self._stream.close()
+        # Capture the reference once: the streaming thread may clear it concurrently.
+        stream = self._stream
+        if stream is not None:
+            stream.close()
 
 
 class OpenAIModel:
@@ -790,25 +785,10 @@ def print_summary():
     print("─" * 64)
 
 
-def display_infinite_status(tps, total_tokens):
-    infinite_stats["current_tps"] = tps
-    infinite_stats["total_tokens"] = total_tokens
-    clear_line()
-    prefix = "≈" if PROVIDER == "openai" else ""
-    print(f"{GREEN}{BOLD}TPS{RESET} {prefix}{tps:7.2f}  {DIM}|{RESET}  "
-          f"{BOLD}Total tokens{RESET} {prefix}{total_tokens:,}", end="", flush=True)
-    update_term_title(f"{prefix}{tps:.1f} t/s | {prefix}{total_tokens:,} tokens")
-
-
 def sigint_handler(signum, frame):
     if CONCURRENT_ACTIVE:
         raise KeyboardInterrupt
     update_term_title("")
-    if RUN_MODE == "infinite":
-        clear_line()
-        print(f"{GREEN}{BOLD}TPS{RESET} {infinite_stats['current_tps']:7.2f}  "
-              f"{DIM}|{RESET}  {BOLD}Total tokens{RESET} {infinite_stats['total_tokens']:,}")
-        sys.exit(0)
     if RUN_MODE == "benchmark":
         clear_line()
         print_summary()
@@ -951,56 +931,14 @@ def run_benchmark(model):
         print()
 
 
-def run_infinite(model):
-    committed_tokens = last_visible_total = 0
-    current_tps = 0.0
-    clear_screen()
-    display_infinite_status(0.0, 0)
-    while True:
-        chat, _ = build_chat()
-        request_live_tokens = 0
-        token_samples = deque()
-        try:
-            prediction_stream = model.respond_stream(chat, config={"temperature": TEMPERATURE})
-            for fragment in prediction_stream:
-                now = time.perf_counter()
-                request_live_tokens += get_fragment_token_count(fragment)
-                token_samples.append((now, request_live_tokens))
-                cutoff = now - TPS_WINDOW_SECONDS
-                while len(token_samples) > 2 and token_samples[0][0] < cutoff:
-                    token_samples.popleft()
-                if len(token_samples) >= 2:
-                    oldest_time, oldest_tokens = token_samples[0]
-                    duration = now - oldest_time
-                    if duration > 0:
-                        current_tps = (request_live_tokens - oldest_tokens) / duration
-                visible_total = committed_tokens + request_live_tokens
-                last_visible_total = max(last_visible_total, visible_total)
-                display_infinite_status(current_tps, last_visible_total)
-            result = prediction_stream.result()
-            result_stats = get_attr(result, ["stats"])
-            exact_request_tokens = get_attr(result_stats,
-                                            ["predicted_tokens_count", "total_output_tokens", "tokens_count"],
-                                            request_live_tokens)
-            committed_tokens += int(exact_request_tokens or 0)
-            last_visible_total = committed_tokens
-            display_infinite_status(current_tps, last_visible_total)
-        except KeyboardInterrupt:
-            raise
-        except Exception:
-            committed_tokens = max(committed_tokens + request_live_tokens, last_visible_total)
-            last_visible_total = committed_tokens
-            display_infinite_status(0.0, committed_tokens)
-            time.sleep(1.0)
-
-
 def run_concurrent(concurrency):
     """Keep one independent streaming request active per worker."""
     global CONCURRENT_ACTIVE
     stop = threading.Event()
     workers = []
     states = [dict(lock=threading.Lock(), live=0, observed=0, committed=0,
-                   active=False, completed=0, failed=0, estimated=0, error="")
+                   active=False, completed=0, failed=0, estimated=0, unverified=0, error="",
+                   stream=None)
               for _ in range(concurrency)]
     samples = deque()
     started = time.monotonic()
@@ -1016,22 +954,28 @@ def run_concurrent(concurrency):
                         with state["lock"]:
                             state["active"] = True
                             state["live"] = 0
+                        stream = None
                         try:
                             stream = model.respond_stream(chat, config={"temperature": TEMPERATURE})
-                            cancelled = False
-                            for fragment in stream:
-                                if stop.is_set():
-                                    stream.cancel()
-                                    cancelled = True
-                                    break
-                                tokens = get_fragment_token_count(fragment)
-                                if tokens:
-                                    with state["lock"]:
-                                        state["live"] += tokens
-                                        state["observed"] += tokens
-                            if cancelled or stop.is_set():
+                            with state["lock"]:
+                                state["stream"] = stream
+                            # Ctrl+C may arrive while respond_stream() is starting.
+                            if stop.is_set():
+                                stream.cancel()
+                            else:
+                                for fragment in stream:
+                                    if stop.is_set():
+                                        stream.cancel()
+                                        break
+                                    tokens = get_fragment_token_count(fragment)
+                                    if tokens:
+                                        with state["lock"]:
+                                            state["live"] += tokens
+                                            state["observed"] += tokens
+                            if stop.is_set():
                                 with state["lock"]:
                                     state["committed"] += state["live"]
+                                    state["unverified"] += int(state["live"] > 0)
                                     state["live"] = 0
                                     state["active"] = False
                                 break
@@ -1039,14 +983,17 @@ def run_concurrent(concurrency):
                             exact = get_attr(result_stats,
                                              ["predicted_tokens_count", "total_output_tokens", "tokens_count"])
                             with state["lock"]:
+                                # Final usage replaces the provisional stream count.
+                                # Without usage, retain the observed/estimated count.
                                 state["committed"] += max(0, int(exact)) if exact is not None else state["live"]
                                 state["live"] = 0
                                 state["active"] = False
                                 state["completed"] += 1
-                                state["estimated"] += int(is_estimated(result_stats))
+                                state["estimated"] += int(exact is None or is_estimated(result_stats))
                         except Exception as exc:
                             with state["lock"]:
                                 state["committed"] += state["live"]
+                                state["unverified"] += int(state["live"] > 0)
                                 state["live"] = 0
                                 state["active"] = False
                                 if not stop.is_set():
@@ -1054,6 +1001,10 @@ def run_concurrent(concurrency):
                                     state["error"] = str(exc).replace("\n", " ")[:180]
                             if stop.is_set() or stop.wait(1.0):
                                 break
+                        finally:
+                            with state["lock"]:
+                                if state["stream"] is stream:
+                                    state["stream"] = None
                         if RUN_MODE == "benchmark" and DELAY_BETWEEN_ROUNDS > 0:
                             if stop.wait(DELAY_BETWEEN_ROUNDS):
                                 break
@@ -1078,35 +1029,43 @@ def run_concurrent(concurrency):
         completed = sum(item["completed"] for item in snapshots)
         failed = sum(item["failed"] for item in snapshots)
         estimated_completed = sum(item["estimated"] for item in snapshots)
+        unverified = sum(item["unverified"] for item in snapshots)
+        # Live output is provisional; completed requests use server usage
+        # when available. Failed/cancelled partial output is unverified.
+        total_prefix = "≈" if active or estimated_completed or unverified else ""
+        tps_prefix = "≈" if PROVIDER == "openai" else ""
         last_error = next((item["error"] for item in reversed(snapshots) if item["error"]), "")
         samples.append((now, observed_tokens))
         while len(samples) > 2 and samples[1][0] <= now - TPS_WINDOW_SECONDS:
             samples.popleft()
         elapsed = now - samples[0][0]
         tps = max(0.0, (observed_tokens - samples[0][1]) / elapsed) if elapsed > 0 else 0.0
-        prefix = "≈" if PROVIDER == "openai" else ""
         if final:
             clear_line()
             print(f"{BOLD}Concurrent Summary{RESET}")
-            print(f"Total output tokens  {prefix}{total:,}")
+            print(f"Total output tokens  {total_prefix}{total:,}")
             print(f"Active requests      {active}/{concurrency}")
             print(f"Completed requests   {completed}")
             print(f"Failed requests      {failed}")
             print(f"Elapsed              {now - started:.1f} s")
             if estimated_completed:
-                print(f"Estimated results    {estimated_completed} (endpoint omitted usage)")
+                print(f"Estimated results    {estimated_completed} (endpoint omitted exact usage)")
+            if unverified:
+                print(f"Unverified partials  {unverified} (failed/cancelled requests)")
+            if active:
+                print(f"{YELLOW}Note: active requests still have provisional token counts.{RESET}")
             if last_error:
                 print(f"{RED}Last error: {last_error}{RESET}")
             update_term_title("")
         else:
             clear_line()
             width = max(1, shutil.get_terminal_size((80, 24)).columns - 1)
-            status = f"TPS {prefix}{tps:.2f} | Tokens {prefix}{total:,} | Active {active}/{concurrency}"
+            status = f"TPS {tps_prefix}{tps:.2f} | Tokens {total_prefix}{total:,} | Active {active}/{concurrency}"
             for part in (f"Done {completed}", f"Failed {failed}"):
                 if len(status) + 3 + len(part) <= width:
                     status += " | " + part
             print(f"{GREEN}{BOLD}{status[:width]}{RESET}", end="", flush=True)
-            update_term_title(f"{prefix}{tps:.1f} t/s | {prefix}{total:,} tokens | {active}/{concurrency} active")
+            update_term_title(f"{tps_prefix}{tps:.1f} t/s | {total_prefix}{total:,} tokens | {active}/{concurrency} active")
         last_draw = now
 
     CONCURRENT_ACTIVE = True
@@ -1126,10 +1085,30 @@ def run_concurrent(concurrency):
                 draw()
     except KeyboardInterrupt:
         stop.set()
+
+        # Do not wait for another token to request cancellation: a worker may
+        # be blocked inside the stream iterator. Cancel concurrently so even a
+        # blocking SDK cancel() cannot freeze the main thread.
+        def request_cancel(stream):
+            try:
+                stream.cancel()
+            except Exception:
+                pass  # The worker will handle any error from its stream.
+
+        for state in states:
+            with state["lock"]:
+                stream = state["stream"]
+            if stream is not None:
+                threading.Thread(target=request_cancel, args=(stream,), daemon=True).start()
+
         deadline = time.monotonic() + 5.0
         for thread in workers:
             thread.join(max(0, deadline - time.monotonic()))
         draw(final=True)
+        remaining = sum(thread.is_alive() for thread in workers)
+        if remaining:
+            print(f"{YELLOW}Warning: {remaining} worker(s) did not stop within 5 s; "
+                  f"requests may still be blocked. Exiting with daemon workers.{RESET}")
     finally:
         CONCURRENT_ACTIVE = False
 
@@ -1147,11 +1126,11 @@ def run():
         MODEL_NAME = select_model(PROVIDER, endpoint)
         concurrency = select_concurrency()
         clear_screen()
-        if concurrency == 1:
-            with model_session() as model:
-                (run_benchmark if RUN_MODE == "benchmark" else run_infinite)(model)
-        else:
+        if RUN_MODE == "infinite" or concurrency > 1:
             run_concurrent(concurrency)
+        else:
+            with model_session() as model:
+                run_benchmark(model)
     except KeyboardInterrupt:
         clear_screen()
         update_term_title("")
