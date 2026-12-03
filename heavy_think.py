@@ -766,7 +766,8 @@ def is_estimated(result_stats):
     return bool(getattr(result_stats, "token_count_estimated", False))
 
 
-def print_summary():
+def print_summary(summary=None):
+    stats = summary if summary is not None else globals()["stats"]
     print()
     print(f"{BOLD}Benchmark Summary{RESET}")
     print("─" * 64)
@@ -800,12 +801,16 @@ def sigint_handler(signum, frame):
 signal.signal(signal.SIGINT, sigint_handler)
 
 
-def run_round(model, round_idx):
-    chat, cache_buster = build_chat()
+def print_benchmark_header(round_idx, cache_buster):
     print(f"{BOLD}Reasoning Benchmark{RESET}  {DIM}Round {round_idx}{RESET}")
     print(f"{DIM}{PROVIDER} | {MODEL_NAME}{RESET}")
     print(f"{DIM}Cache salt: {cache_buster}{RESET}")
     print("─" * 64)
+
+
+def run_round(model, round_idx):
+    chat, cache_buster = build_chat()
+    print_benchmark_header(round_idx, cache_buster)
     request_start = time.perf_counter()
     first_token_time = None
     live_total_tokens = live_reasoning_tokens = 0
@@ -935,14 +940,19 @@ def run_concurrent(concurrency):
     """Keep one independent streaming request active per worker."""
     global CONCURRENT_ACTIVE
     stop = threading.Event()
+    changed = threading.Event()
+    round_barrier = (threading.Barrier(
+        concurrency, action=lambda: stop.wait(DELAY_BETWEEN_ROUNDS)
+    ) if RUN_MODE == "benchmark" else None)
     workers = []
     states = [dict(lock=threading.Lock(), live=0, observed=0, committed=0,
                    active=False, completed=0, failed=0, estimated=0, unverified=0, error="",
-                   stream=None)
+                   stream=None, phase="Waiting", progress=0.0, token_samples=deque(), round=0, salt="pending",
+                   reasoning=0, result_reasoning=0, result_content=0, result_total=0, result_time=0.0, result_tps=[])
               for _ in range(concurrency)]
     samples = deque()
     started = time.monotonic()
-    last_draw = 0.0
+    header_drawn = False
 
     def worker(index):
         state = states[index]
@@ -950,13 +960,27 @@ def run_concurrent(concurrency):
             try:
                 with model_session() as model:
                     while not stop.is_set():
-                        chat, _ = build_chat()
+                        chat, cache_buster = build_chat()
                         with state["lock"]:
+                            state["round"] += 1
+                            state["salt"] = cache_buster
                             state["active"] = True
                             state["live"] = 0
+                            state["reasoning"] = 0
+                            request_started = time.monotonic()
+                            state["phase"] = "Prefill"
+                            state["progress"] = 0.0
+                            state["token_samples"].clear()
+                        changed.set()
                         stream = None
                         try:
-                            stream = model.respond_stream(chat, config={"temperature": TEMPERATURE})
+                            def on_progress(progress):
+                                with state["lock"]:
+                                    state["progress"] = progress
+                                changed.set()
+
+                            stream = model.respond_stream(chat, config={"temperature": TEMPERATURE},
+                                                          on_prompt_processing_progress=on_progress)
                             with state["lock"]:
                                 state["stream"] = stream
                             # Ctrl+C may arrive while respond_stream() is starting.
@@ -972,6 +996,14 @@ def run_concurrent(concurrency):
                                         with state["lock"]:
                                             state["live"] += tokens
                                             state["observed"] += tokens
+                                            state["phase"] = ("Reasoning" if get_attr(fragment, ["reasoning_type"], "none") == "reasoning" else "Output")
+                                            if state["phase"] == "Reasoning":
+                                                state["reasoning"] += tokens
+                                            now = time.monotonic()
+                                            state["token_samples"].append((now, state["live"]))
+                                            while len(state["token_samples"]) > 2 and state["token_samples"][1][0] <= now - TPS_WINDOW_SECONDS:
+                                                state["token_samples"].popleft()
+                                        changed.set()
                             if stop.is_set():
                                 with state["lock"]:
                                     state["committed"] += state["live"]
@@ -985,9 +1017,19 @@ def run_concurrent(concurrency):
                             with state["lock"]:
                                 # Final usage replaces the provisional stream count.
                                 # Without usage, retain the observed/estimated count.
-                                state["committed"] += max(0, int(exact)) if exact is not None else state["live"]
+                                result_total = max(0, int(exact)) if exact is not None else state["live"]
+                                result_reasoning = get_attr(result_stats, ["reasoning_output_tokens", "reasoning_tokens_count", "reasoning_tokens"], state["reasoning"])
+                                result_reasoning = min(result_total, max(0, int(result_reasoning or 0)))
+                                duration = time.monotonic() - request_started
+                                state["result_total"] += result_total
+                                state["result_reasoning"] += result_reasoning
+                                state["result_content"] += result_total - result_reasoning
+                                state["result_time"] += duration
+                                state["result_tps"].append(get_attr(result_stats, ["tokens_per_second"], result_total / duration if duration else 0))
+                                state["committed"] += result_total
                                 state["live"] = 0
                                 state["active"] = False
+                                state["phase"] = "Done"
                                 state["completed"] += 1
                                 state["estimated"] += int(exact is None or is_estimated(result_stats))
                         except Exception as exc:
@@ -996,6 +1038,7 @@ def run_concurrent(concurrency):
                                 state["unverified"] += int(state["live"] > 0)
                                 state["live"] = 0
                                 state["active"] = False
+                                state["phase"] = "Failed"
                                 if not stop.is_set():
                                     state["failed"] += 1
                                     state["error"] = str(exc).replace("\n", " ")[:180]
@@ -1005,24 +1048,31 @@ def run_concurrent(concurrency):
                             with state["lock"]:
                                 if state["stream"] is stream:
                                     state["stream"] = None
-                        if RUN_MODE == "benchmark" and DELAY_BETWEEN_ROUNDS > 0:
-                            if stop.wait(DELAY_BETWEEN_ROUNDS):
-                                break
+                            changed.set()
+                        if round_barrier is not None:
+                            try:
+                                round_barrier.wait()
+                            except threading.BrokenBarrierError:
+                                return
             except Exception as exc:
                 with state["lock"]:
                     state["active"] = False
+                    state["phase"] = "Failed"
                     state["failed"] += 1
                     state["error"] = str(exc).replace("\n", " ")[:180]
+                changed.set()
                 if stop.wait(1.0):
                     break
 
     def draw(final=False):
-        nonlocal last_draw
+        nonlocal header_drawn
         now = time.monotonic()
         snapshots = []
         for state in states:
             with state["lock"]:
-                snapshots.append(state.copy())
+                snapshot = state.copy()
+                snapshot["token_samples"] = list(state["token_samples"])
+                snapshots.append(snapshot)
         total = sum(item["committed"] + item["live"] for item in snapshots)
         observed_tokens = sum(item["observed"] for item in snapshots)
         active = sum(item["active"] for item in snapshots)
@@ -1042,31 +1092,71 @@ def run_concurrent(concurrency):
         tps = max(0.0, (observed_tokens - samples[0][1]) / elapsed) if elapsed > 0 else 0.0
         if final:
             clear_line()
-            print(f"{BOLD}Concurrent Summary{RESET}")
-            print(f"Total output tokens  {total_prefix}{total:,}")
-            print(f"Active requests      {active}/{concurrency}")
-            print(f"Completed requests   {completed}")
-            print(f"Failed requests      {failed}")
-            print(f"Elapsed              {now - started:.1f} s")
-            if estimated_completed:
-                print(f"Estimated results    {estimated_completed} (endpoint omitted exact usage)")
-            if unverified:
-                print(f"Unverified partials  {unverified} (failed/cancelled requests)")
-            if active:
-                print(f"{YELLOW}Note: active requests still have provisional token counts.{RESET}")
-            if last_error:
-                print(f"{RED}Last error: {last_error}{RESET}")
+            if RUN_MODE == "benchmark":
+                print_summary(dict(
+                    total_rounds=max(1, min(item["round"] for item in snapshots)),
+                    successful_rounds=completed, failed_rounds=failed,
+                    total_reasoning_tokens=sum(item["result_reasoning"] for item in snapshots),
+                    total_content_tokens=sum(item["result_content"] for item in snapshots),
+                    total_output_tokens=sum(item["result_total"] for item in snapshots),
+                    total_time=sum(item["result_time"] for item in snapshots),
+                    all_round_tps=[value for item in snapshots for value in item["result_tps"]],
+                    estimated_rounds=estimated_completed,
+                ))
+            else:
+                print(f"{BOLD}Concurrent Summary{RESET}")
+                print(f"Total output tokens  {total_prefix}{total:,}")
+                print(f"Active requests      {active}/{concurrency}")
+                print(f"Completed requests   {completed}")
+                print(f"Failed requests      {failed}")
+                print(f"Elapsed              {now - started:.1f} s")
+                if estimated_completed:
+                    print(f"Estimated results    {estimated_completed} (endpoint omitted exact usage)")
+                if unverified:
+                    print(f"Unverified partials  {unverified} (failed/cancelled requests)")
+                if active:
+                    print(f"{YELLOW}Note: active requests still have provisional token counts.{RESET}")
+                if last_error:
+                    print(f"{RED}Last error: {last_error}{RESET}")
             update_term_title("")
         else:
-            clear_line()
             width = max(1, shutil.get_terminal_size((80, 24)).columns - 1)
             status = f"TPS {tps_prefix}{tps:.2f} | Tokens {total_prefix}{total:,} | Active {active}/{concurrency}"
             for part in (f"Done {completed}", f"Failed {failed}"):
                 if len(status) + 3 + len(part) <= width:
                     status += " | " + part
-            print(f"{GREEN}{BOLD}{status[:width]}{RESET}", end="", flush=True)
+            if RUN_MODE == "benchmark":
+                if header_drawn:
+                    sys.stdout.write("\r\033[4A")
+                rounds = max(1, min(item["round"] for item in snapshots))
+                salts = snapshots[0]["salt"]
+                if concurrency > 1:
+                    salts += f" (+{concurrency - 1})"
+                for line in (
+                    f"{BOLD}Reasoning Benchmark{RESET}  {DIM}Round {rounds}{RESET}",
+                    f"{DIM}{PROVIDER} | {MODEL_NAME}{RESET}",
+                    f"{DIM}Cache salt: {salts}{RESET}",
+                    "─" * 64,
+                ):
+                    sys.stdout.write("\r\033[2K" + line + "\n")
+                header_drawn = True
+                phases = [item["phase"] for item in snapshots if item["active"]]
+                phase = ("Reasoning" if "Reasoning" in phases else
+                         "Output" if "Output" in phases else
+                         "Prefill" if phases else "Waiting")
+                if phase == "Prefill":
+                    progress = sum(item["progress"] for item in snapshots if item["active"]) / max(1, active)
+                    clear_line()
+                    print(f"{YELLOW}Prefill{RESET}     {BOLD}{progress * 100:6.2f}%{RESET}", end="", flush=True)
+                else:
+                    phase_color = CYAN if phase == "Reasoning" else GREEN
+                    clear_line()
+                    print(f"{phase_color}{phase:<10}{RESET} {BOLD}{tps_prefix}{tps:7.2f} t/s{RESET}  "
+                          f"{DIM}{total_prefix}{total:,} tokens{RESET}", end="", flush=True)
+            else:
+                sys.stdout.write("\r\033[2K" + status[:width])
+                sys.stdout.flush()
             update_term_title(f"{tps_prefix}{tps:.1f} t/s | {total_prefix}{total:,} tokens | {active}/{concurrency} active")
-        last_draw = now
 
     CONCURRENT_ACTIVE = True
     try:
@@ -1075,16 +1165,18 @@ def run_concurrent(concurrency):
             workers.append(thread)
             thread.start()
         clear_screen()
-        print(f"{BOLD}{'Benchmark' if RUN_MODE == 'benchmark' else 'Infinite'} | "
-              f"Concurrent requests: {concurrency}{RESET}")
-        print(f"{DIM}{PROVIDER} | {MODEL_NAME} | Ctrl+C to stop{RESET}\n")
+        if RUN_MODE != "benchmark":
+            print(f"{BOLD}Infinite | Concurrent requests: {concurrency}{RESET}")
+            print(f"{DIM}{PROVIDER} | {MODEL_NAME} | Ctrl+C to stop{RESET}\n")
         draw()
         while True:
-            time.sleep(0.1)
-            if time.monotonic() - last_draw >= 0.5:
-                draw()
+            changed.wait()
+            changed.clear()
+            draw()
     except KeyboardInterrupt:
         stop.set()
+        if round_barrier is not None:
+            round_barrier.abort()
 
         # Do not wait for another token to request cancellation: a worker may
         # be blocked inside the stream iterator. Cancel concurrently so even a
