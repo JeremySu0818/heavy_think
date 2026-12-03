@@ -734,7 +734,6 @@ class OpenAIStreamAdapter:
         return self._result
 
     def cancel(self):
-        # Capture the reference once: the streaming thread may clear it concurrently.
         stream = self._stream
         if stream is not None:
             stream.close()
@@ -983,7 +982,6 @@ def run_concurrent(concurrency):
                                                           on_prompt_processing_progress=on_progress)
                             with state["lock"]:
                                 state["stream"] = stream
-                            # Ctrl+C may arrive while respond_stream() is starting.
                             if stop.is_set():
                                 stream.cancel()
                             else:
@@ -1015,8 +1013,6 @@ def run_concurrent(concurrency):
                             exact = get_attr(result_stats,
                                              ["predicted_tokens_count", "total_output_tokens", "tokens_count"])
                             with state["lock"]:
-                                # Final usage replaces the provisional stream count.
-                                # Without usage, retain the observed/estimated count.
                                 result_total = max(0, int(exact)) if exact is not None else state["live"]
                                 result_reasoning = get_attr(result_stats, ["reasoning_output_tokens", "reasoning_tokens_count", "reasoning_tokens"], state["reasoning"])
                                 result_reasoning = min(result_total, max(0, int(result_reasoning or 0)))
@@ -1080,8 +1076,6 @@ def run_concurrent(concurrency):
         failed = sum(item["failed"] for item in snapshots)
         estimated_completed = sum(item["estimated"] for item in snapshots)
         unverified = sum(item["unverified"] for item in snapshots)
-        # Live output is provisional; completed requests use server usage
-        # when available. Failed/cancelled partial output is unverified.
         total_prefix = "≈" if active or estimated_completed or unverified else ""
         tps_prefix = "≈" if PROVIDER == "openai" else ""
         last_error = next((item["error"] for item in reversed(snapshots) if item["error"]), "")
@@ -1178,14 +1172,11 @@ def run_concurrent(concurrency):
         if round_barrier is not None:
             round_barrier.abort()
 
-        # Do not wait for another token to request cancellation: a worker may
-        # be blocked inside the stream iterator. Cancel concurrently so even a
-        # blocking SDK cancel() cannot freeze the main thread.
         def request_cancel(stream):
             try:
                 stream.cancel()
             except Exception:
-                pass  # The worker will handle any error from its stream.
+                pass
 
         for state in states:
             with state["lock"]:
